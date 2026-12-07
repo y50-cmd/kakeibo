@@ -429,7 +429,7 @@ function renderSettings(){
 /* 固定収支ダイアログ */
 function fixedDialog(f){
   const isNew = !f;
-  const d = f ? {...f} : {type:'out', amount:'', cat:S.cats.out[0]?.name, memo:'', day:Number(todayStr().slice(8)), start:ym(todayStr()), end:''};
+  const d = f ? {...f} : {type:'out', amount:'', cat:S.cats.out[0]?.name, memo:'', day:1, start:ym(todayStr()), end:''};
   const dlg = $('#dlg');
   const draw = () => {
     dlg.innerHTML = `<h2>${isNew?'固定収支を追加':'固定収支を編集'}</h2>
