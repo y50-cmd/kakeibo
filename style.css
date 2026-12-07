@@ -130,3 +130,4 @@ dialog .row{margin-bottom:8px}
 .mrow span{width:36px;color:var(--sub)}
 .mrow b{flex:1;text-align:right}
 .mrow small{width:110px;text-align:right;color:var(--sub);font-size:12px}
+textarea.ro{width:100%;border:0;background:#f1f1ee;border-radius:8px;padding:8px 10px;font:13px/1.5 ui-monospace,Menlo,monospace;resize:none;word-break:break-all}

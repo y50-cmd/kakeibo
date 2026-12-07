@@ -27,7 +27,7 @@ function load(){
     save();
   }
 }
-function save(){ localStorage.setItem(KEY, JSON.stringify(S)); }
+function save(){ localStorage.setItem(KEY, JSON.stringify(S)); scheduleSync(); }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
 
 /* ===== 日付・表示 ===== */
@@ -94,7 +94,8 @@ function renderInput(){
   $('#top').innerHTML = `${editing ? '<b>編集</b>' : ''}<div class="seg" id="type" style="flex:1">
         <button data-v="out" class="out ${form.type==='out'?'on':''}">支出</button>
         <button data-v="in" class="in ${form.type==='in'?'on':''}">収入</button></div>${editing ? '<button class="mini" id="cancel">キャンセル</button>' : ''}`;
-  const days = S.lastBackup ? Math.floor((Date.now() - S.lastBackup)/864e5) : null;
+  const lastBk = Math.max(S.lastBackup || 0, SY.last || 0);
+  const days = lastBk ? Math.floor((Date.now() - lastBk)/864e5) : null;
   const needBk = S.entries.length > 0 && (days === null || days >= 30);
   $('#view').innerHTML = `
     ${needBk ? `<div class="banner">${days === null ? 'まだバックアップがありません' : `最後のバックアップから${days}日たちました`}。設定 → バックアップ から保存しておきましょう。</div>` : ''}
@@ -413,10 +414,18 @@ function renderSettings(){
       <button class="item" id="csv"><span class="nm">CSVで書き出し<small>Excel・スプレッドシート用</small></span><span class="chev">›</span></button></div>
     <input type="file" id="file" accept=".json,application/json" hidden>
 
-    <div class="sec">Googleドライブ自動同期</div>
-    <div class="list"><div class="item"><span class="nm">準備中<small>使うGoogleアカウントが決まったら設定します</small></span></div></div>
+    <div class="sec">Googleドライブ自動バックアップ</div>
+    ${SY.url ? `<div class="list">
+      <div class="item"><span class="nm">${SY.err ? `<span class="c-out">⚠ ${esc(SY.err)}</span>` : '自動バックアップ：オン'}
+        <small>最終: ${SY.last ? new Date(SY.last).toLocaleString('ja-JP') : 'まだ'}${SY.dirty ? '（未送信の変更あり）' : ''}</small></span></div>
+      <button class="item" id="gNow"><span class="nm">今すぐバックアップ</span><span class="chev">›</span></button>
+      <button class="item" id="gLoad"><span class="nm">Googleドライブから復元<small>機種変更したらここから読み込み</small></span><span class="chev">›</span></button>
+      <button class="item" id="gInfo"><span class="nm">復元用の情報（URLとキー）<small>新しいスマホで必要です。メモ等に控えてください</small></span><span class="chev">›</span></button>
+      <button class="item" id="gOff"><span class="nm" style="color:var(--out)">連携を解除</span></button></div>`
+    : `<div class="list"><button class="item" id="gSet"><span class="nm">設定する<small>入力するたびに自分のGoogleドライブへ自動保存</small></span><span class="chev">›</span></button></div>`}
 
-    <div class="note">データはこのスマホの中だけに保存され、外部には送信されません。<br>明細 ${S.entries.length}件</div>`;
+    <div class="note">データはこのスマホの中に保存されます。${SY.url ? 'Googleドライブ連携中は、あなたのGoogleドライブの「家計簿バックアップ」フォルダにも保存されます。' : '外部には送信されません。'}<br>明細 ${S.entries.length}件</div>`;
+  bindSyncUI();
   $('#addFx').onclick = () => fixedDialog();
   document.querySelectorAll('[data-fx]').forEach(b => b.onclick = () => fixedDialog(S.fixed.find(f => f.id === b.dataset.fx)));
   document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => catDialog(b.dataset.cat));
@@ -538,11 +547,126 @@ function importJSON(e){
     let d;
     try{ d = JSON.parse(r.result); }catch(_){ alert('ファイルを読み込めませんでした'); return; }
     if (!d || !Array.isArray(d.entries) || !d.cats){ alert('家計簿のバックアップファイルではありません'); return; }
-    if (!confirm(`バックアップ（明細${d.entries.length}件）で、今のデータを置き換えます。よろしいですか？`)) return;
-    localStorage.setItem(KEY, JSON.stringify(d)); load(); // load() が欠けた項目を補う
-    applyFixed(); toast('復元しました'); renderSettings();
+    replaceData(d);
   };
   r.readAsText(f);
+}
+function replaceData(d){
+  if (!confirm(`バックアップ（明細${d.entries.length}件）で、今のデータを置き換えます。よろしいですか？`)) return false;
+  localStorage.setItem(KEY, JSON.stringify(d)); load(); // load() が欠けた項目を補う
+  applyFixed(); toast('復元しました'); renderSettings();
+  return true;
+}
+
+/* ===== Googleドライブ自動バックアップ（自分のGoogle Apps Script経由） ===== */
+const SKEY = 'kakeibo-sync';   // 連携設定は家計簿データとは別に保存（書き出しファイルに含めない）
+let SY = (() => { try{ return JSON.parse(localStorage.getItem(SKEY)); }catch(e){ return null; } })()
+  || {url:'', key:'', last:0, err:'', dirty:false};
+const saveSY = () => localStorage.setItem(SKEY, JSON.stringify(SY));
+let syncTimer = null, syncing = false, syncVer = 0;
+async function gas(action, extra){
+  const r = await fetch(SY.url, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body: JSON.stringify({action, key:SY.key, ...extra})});
+  return r.json();
+}
+function scheduleSync(){
+  if (!SY.url) return;
+  syncVer++; SY.dirty = true; saveSY();
+  clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 3000);
+}
+async function syncNow(manual){
+  if (!SY.url || syncing) return;
+  clearTimeout(syncTimer); syncing = true;
+  const v = syncVer;
+  try{
+    const r = await gas('save', {data:S});
+    if (!r.ok) throw new Error(r.error);
+    SY.last = Date.now(); SY.err = '';
+    if (v === syncVer) SY.dirty = false;
+    if (manual) toast('Googleドライブに保存しました');
+  }catch(e){
+    SY.err = e.message === 'auth' ? 'キーが一致しません' : '通信できませんでした（次回の変更時に再送します）';
+    if (manual) toast('保存できませんでした');
+  }finally{
+    syncing = false; saveSY();
+    if (v !== syncVer && SY.dirty) syncTimer = setTimeout(syncNow, 3000);
+    if (tab === 'settings' && !$('#dlg').open) renderSettings();
+  }
+}
+const randomKey = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2,'0')).join('');
+
+function bindSyncUI(){
+  if ($('#gSet')) $('#gSet').onclick = syncSetupDialog;
+  if (!SY.url) return;
+  $('#gNow').onclick = () => syncNow(true);
+  $('#gLoad').onclick = restoreFromDrive;
+  $('#gInfo').onclick = syncInfoDialog;
+  $('#gOff').onclick = () => {
+    if (!confirm('Googleドライブとの連携を解除しますか？\n（ドライブにある保存済みのファイルは残ります）')) return;
+    SY = {url:'', key:'', last:0, err:'', dirty:false}; saveSY(); renderSettings(); toast('解除しました');
+  };
+}
+async function restoreFromDrive(){
+  try{
+    const r = await gas('load');
+    if (!r.ok){ alert(r.error === 'nodata' ? 'Googleドライブにまだバックアップがありません' : r.error === 'auth' ? 'キーが一致しません' : '読み込めませんでした: ' + r.error); return; }
+    if (!r.data || !Array.isArray(r.data.entries)){ alert('バックアップの形式が正しくありません'); return; }
+    replaceData(r.data);
+  }catch(e){ alert('通信できませんでした。電波の良い場所で試してください。'); }
+}
+function syncSetupDialog(){
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<h2>Googleドライブ自動バックアップ</h2>
+    <div class="note" style="margin:0 0 10px">準備したGoogle Apps ScriptのURL（…/exec で終わるもの）を貼り付けてください。</div>
+    <div class="row"><label>URL</label><input id="gu" placeholder="https://script.google.com/macros/s/…/exec" autocapitalize="off" autocorrect="off"></div>
+    <div class="row"><label>キー</label><input id="gk" placeholder="初めてなら空欄" autocapitalize="off" autocorrect="off"></div>
+    <div class="note">機種変更で復元する場合だけ、前のスマホの「復元用の情報」にあるキーを入力します。初めての設定なら空欄のままでOKです（自動で作ります）。</div>
+    <div class="btns"><button class="btn sub" id="gx">閉じる</button><button class="btn" id="gok">接続する</button></div>`;
+  $('#gx').onclick = () => dlg.close();
+  $('#gok').onclick = async () => {
+    const url = $('#gu').value.trim(), typed = $('#gk').value.trim();
+    if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)){ toast('URLの形式が違います（…/exec で終わるもの）'); return; }
+    if (typed && typed.length < 20){ toast('キーが短すぎます'); return; }
+    const prev = SY;
+    SY = {url, key: typed || randomKey(), last:0, err:'', dirty:false};
+    $('#gok').textContent = '接続中…'; $('#gok').disabled = true;
+    try{
+      const r = await gas('ping');
+      if (!r.ok){
+        SY = prev;
+        alert(r.error === 'auth' ? 'このスクリプトには別のキーが登録されています。\n前のスマホの「復元用の情報」にあるキーを入力してください。' : '接続できませんでした: ' + r.error);
+        $('#gok').textContent = '接続する'; $('#gok').disabled = false; return;
+      }
+    }catch(e){
+      SY = prev; alert('接続できませんでした。URLと、スクリプトの公開設定（アクセス：全員）を確認してください。');
+      $('#gok').textContent = '接続する'; $('#gok').disabled = false; return;
+    }
+    saveSY(); dlg.close();
+    if (typed){
+      toast('接続しました');
+      if (confirm('Googleドライブのバックアップから、このスマホにデータを復元しますか？')) await restoreFromDrive();
+      else renderSettings();
+    } else {
+      renderSettings(); await syncNow(true);
+      syncInfoDialog(true);
+    }
+  };
+  dlg.showModal();
+}
+function syncInfoDialog(first){
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<h2>${first === true ? '接続しました' : '復元用の情報'}</h2>
+    <div class="note" style="margin:0 0 10px">機種変更のとき、新しいスマホでこの<b>URLとキー</b>を入力すると、データを復元できます。<br>
+      iPhoneの「メモ」や「パスワード」に控えておいてください。<b>キーは他人に教えないでください</b>（パスワードと同じです）。</div>
+    <div class="sec" style="margin-top:0">URL</div><textarea readonly rows="3" class="ro">${esc(SY.url)}</textarea>
+    <div class="sec">キー</div><textarea readonly rows="2" class="ro">${esc(SY.key)}</textarea>
+    <div class="btns"><button class="btn sub" id="gcp">まとめてコピー</button><button class="btn" id="gx">閉じる</button></div>`;
+  $('#gx').onclick = () => dlg.close();
+  $('#gcp').onclick = async () => {
+    try{ await navigator.clipboard.writeText(`家計簿バックアップ\nURL: ${SY.url}\nキー: ${SY.key}`); toast('コピーしました'); }
+    catch(e){ toast('コピーできませんでした。長押しで選択してください'); }
+  };
+  if (!dlg.open) dlg.showModal();
 }
 
 /* ===== 起動 ===== */
@@ -552,4 +676,9 @@ applyFixed();
 render();
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
-document.addEventListener('visibilitychange', () => { if (!document.hidden && applyFixed()) render(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){ if (SY.dirty) syncNow(); return; }   // アプリを閉じる前に未送信分を送る
+  if (applyFixed()) render();
+  if (SY.dirty) syncNow();
+});
+if (SY.url && SY.dirty) setTimeout(syncNow, 1500);           // 前回送れなかった分を再送
