@@ -6,7 +6,7 @@ const DEFAULT = () => ({
   version: 1,
   entries: [],   // {id,date,type:'out'|'in',amount,cat,memo,fixedId?}
   cats: {
-    out: ['食費','日用品','交通費','交際費','趣味','衣服','美容','医療','通信費','住居費','光熱費','その他']
+    out: ['食費','日用品','交通費','交際費','趣味','衣服','美容','医療','通信費','住居費','電気代','ガス代','水道代','その他']
       .map((n,i)=>({name:n,color:COLORS[i%COLORS.length]})),
     in: ['給料','賞与','臨時収入','その他'].map((n,i)=>({name:n,color:COLORS[(i+4)%COLORS.length]})),
   },
@@ -18,6 +18,14 @@ function load(){
   try{ S = JSON.parse(localStorage.getItem(KEY)) || DEFAULT(); }catch(e){ S = DEFAULT(); }
   const d = DEFAULT();
   for (const k in d) if (S[k] === undefined) S[k] = d[k];
+  // 初版のデータ：光熱費の後ろに電気代・ガス代・水道代を1回だけ追加（光熱費は過去分のため残す）
+  if (!S.migr1){
+    S.migr1 = true;
+    const out = S.cats.out, i = out.findIndex(c => c.name === '光熱費');
+    if (i >= 0 && !out.some(c => c.name === '電気代'))
+      out.splice(i+1, 0, {name:'電気代',color:'#f0a33a'}, {name:'ガス代',color:'#3bafda'}, {name:'水道代',color:'#4a6bd6'});
+    save();
+  }
 }
 function save(){ localStorage.setItem(KEY, JSON.stringify(S)); }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
@@ -249,9 +257,23 @@ function renderList(){
 }
 
 /* ===== レポート ===== */
+let reportMode = 'month';           // 'month' | 'year'
+let year = String(new Date().getFullYear());
+let yearCat = '';                    // '' = 全カテゴリ
+const modeSeg = () => `<div class="seg mode" id="rmode">
+  <button data-v="month" class="${reportMode==='month'?'on':''}">月別</button>
+  <button data-v="year" class="${reportMode==='year'?'on':''}">年間</button></div>`;
+function bindModeSeg(){
+  $('#rmode').onclick = e => { const v = e.target.dataset.v; if (!v || v === reportMode) return;
+    reportMode = v; if (v === 'year') year = month.slice(0,4); else if (month.slice(0,4) !== year) month = `${year}-${month.slice(5)}`;
+    renderReport(); };
+}
+const yenShort = v => v >= 10000 ? (Math.round(v/1000)/10) + '万' : v.toLocaleString('ja-JP');
+
 function renderReport(){
-  $('#top').innerHTML = monthBar();
-  bindMonthBar();
+  if (reportMode === 'year') return renderYear();
+  $('#top').innerHTML = monthBar() + modeSeg();
+  bindMonthBar(); bindModeSeg();
   $('#view').onclick = null;
   const list = S.entries.filter(e => ym(e.date) === month);
   const sel = list.filter(e => e.type === reportType);
@@ -290,6 +312,79 @@ function renderReport(){
       <line x1="8" y1="120" x2="316" y2="120" stroke="#e6e6e2"/></svg>
       <div class="note" style="text-align:center"><span class="c-in">■</span> 収入　<span class="c-out">■</span> 支出</div></div>`;
   $('#rt').onclick = e => { const v = e.target.dataset.v; if (v){ reportType = v; renderReport(); } };
+}
+
+/* 年間レポート：カテゴリ別の年間合計と、選んだカテゴリの1〜12月推移（前年比較つき） */
+function renderYear(){
+  $('#top').innerHTML = `<div class="monthbar"><button id="py">‹</button><b style="min-width:80px">${year}年</b><button id="ny">›</button></div>` + modeSeg();
+  $('#py').onclick = () => { year = String(+year - 1); renderYear(); };
+  $('#ny').onclick = () => { year = String(+year + 1); renderYear(); };
+  bindModeSeg();
+  const t = reportType;
+  const inYear = (y) => S.entries.filter(e => e.date.slice(0,4) === y);
+  const all = inYear(year), prevAll = inYear(String(+year - 1));
+  const sel = all.filter(e => e.type === t);
+  // カテゴリ別年間合計
+  const by = {};
+  for (const e of sel) (by[e.cat] ||= {sum:0, months:new Set()}), by[e.cat].sum += e.amount, by[e.cat].months.add(e.date.slice(5,7));
+  const rows = Object.entries(by).sort((a,b)=>b[1].sum-a[1].sum);
+  const total = rows.reduce((a,r)=>a+r[1].sum, 0);
+  if (yearCat && !by[yearCat] && !prevAll.some(e=>e.type===t && e.cat===yearCat)) yearCat = '';
+  // 選択カテゴリの月別
+  const match = e => e.type === t && (!yearCat || e.cat === yearCat);
+  const perMonth = list => { const a = Array(12).fill(0); for (const e of list) if (match(e)) a[+e.date.slice(5,7)-1] += e.amount; return a; };
+  const cur = perMonth(all), prev = perMonth(prevAll);
+  const hasPrev = prev.some(v => v > 0);
+  const now = todayStr(), nowY = now.slice(0,4), nowM = +now.slice(5,7);
+  const isFuture = i => year > nowY || (year === nowY && i+1 > nowM);
+  const recorded = cur.filter(v => v > 0);
+  const ysum = recorded.reduce((a,b)=>a+b, 0);
+  const avg = recorded.length ? Math.round(ysum / recorded.length) : 0;
+  const maxI = ysum ? cur.indexOf(Math.max(...cur)) : -1;
+  const color = yearCat ? catColor(t, yearCat) : (t === 'out' ? '#e0604f' : '#2f9e7a');
+  const mx = Math.max(1, ...cur, ...(hasPrev ? prev : []));
+  const H = 120, slot = 26;
+  const bars = cur.map((v,i) => {
+    const x = 10 + i*slot, hc = v/mx*H, hp = prev[i]/mx*H;
+    return `${hasPrev ? `<rect x="${x}" y="${130-hp}" width="9" height="${hp}" rx="2" fill="#d9d9d4"/>` : ''}
+      <rect x="${hasPrev ? x+10 : x+4}" y="${130-hc}" width="${hasPrev ? 12 : 16}" height="${hc}" rx="2" fill="${color}" opacity="${i===maxI?1:.8}"/>
+      ${v ? `<text x="${x+11}" y="${126-hc}" text-anchor="middle" font-size="7.5" fill="#6b6b67">${yenShort(v)}</text>` : ''}
+      <text x="${x+11}" y="144" text-anchor="middle" font-size="9" fill="${isFuture(i)?'#c4c4c0':'#8a8a86'}">${i+1}</text>`;
+  }).join('');
+  const prevSum = prev.reduce((a,b)=>a+b, 0);
+  $('#view').onclick = null;
+  $('#view').innerHTML = sumCard(all) + `
+    <div class="seg" id="rt" style="margin-bottom:10px">
+      <button data-v="out" class="out ${t==='out'?'on':''}">支出</button>
+      <button data-v="in" class="in ${t==='in'?'on':''}">収入</button></div>
+    <div class="card">
+      <div class="yhead"><b><span class="dot" style="background:${color}"></span>${yearCat ? esc(yearCat) : `${t==='out'?'支出':'収入'}全体`}</b>
+        ${yearCat ? '<button class="mini" id="allc">全カテゴリ</button>' : ''}</div>
+      <div class="ystats">
+        <div><span>年間合計</span><b>${yen(ysum)}</b></div>
+        <div><span>月平均</span><b>${yen(avg)}</b></div>
+        <div><span>最高</span><b>${maxI >= 0 ? `${maxI+1}月` : '—'}</b></div></div>
+      <svg width="100%" viewBox="0 0 332 150">${bars}<line x1="6" y1="130" x2="326" y2="130" stroke="#e6e6e2"/></svg>
+      ${hasPrev ? `<div class="note" style="text-align:center"><span style="color:#c9c9c4">■</span> ${+year-1}年　<span style="color:${color}">■</span> ${year}年
+        （前年合計 ${yen(prevSum)}${prevSum ? `、${ysum>=prevSum?'+':''}${Math.round((ysum-prevSum)/prevSum*100)}%` : ''}）</div>` : ''}
+      <details class="mtable"><summary>月ごとの金額</summary>
+        ${cur.map((v,i) => isFuture(i) && !v ? '' : `<div class="mrow"><span>${i+1}月</span><b>${v ? yen(v) : '—'}</b>${hasPrev ? `<small>前年 ${prev[i] ? yen(prev[i]) : '—'}</small>` : ''}</div>`).join('')}
+      </details>
+      <div class="note">月平均は記録がある月だけで計算しています。</div>
+    </div>
+    <div class="sec">カテゴリ別の年間合計（タップで推移を表示）</div>
+    <div class="card legend" style="padding:4px 0">${rows.length ? rows.map(([n,r]) => `
+      <button class="item yrow ${n===yearCat?'sel':''}" data-cat="${esc(n)}">
+        <span class="dot" style="background:${catColor(t,n)}"></span>
+        <span class="nm">${esc(n)}<small>月平均 ${yen(Math.round(r.sum / r.months.size))}・${r.months.size}か月</small>
+          <div class="bar"><i style="width:${r.sum/total*100}%;background:${catColor(t,n)}"></i></div></span>
+        <span style="color:var(--sub);font-size:13px;width:40px;text-align:right">${Math.round(r.sum/total*100)}%</span>
+        <span class="am">${yen(r.sum)}</span></button>`).join('') : '<div class="empty">データがありません</div>'}</div>`;
+  $('#rt').onclick = e => { const v = e.target.dataset.v; if (v && v !== reportType){ reportType = v; yearCat = ''; renderYear(); } };
+  if ($('#allc')) $('#allc').onclick = () => { yearCat = ''; renderYear(); };
+  document.querySelectorAll('.yrow').forEach(b => b.onclick = () => {
+    yearCat = b.dataset.cat === yearCat ? '' : b.dataset.cat; renderYear(); window.scrollTo({top:0, behavior:'smooth'});
+  });
 }
 
 /* ===== 設定 ===== */
