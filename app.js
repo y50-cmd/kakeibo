@@ -74,52 +74,61 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
 
 function render(){
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('#view').style.paddingBottom = '';
+  document.body.classList.remove('typing');
   ({input:renderInput, list:renderList, report:renderReport, settings:renderSettings})[tab]();
 }
 
 /* ===== 入力 ===== */
 function renderInput(){
   const editing = !!form.id;
-  $('#top').innerHTML = `<h1>${editing ? '編集' : '入力'}</h1>${editing ? '<button class="mini" id="cancel">キャンセル</button>' : ''}`;
+  // 支出/収入の切替はヘッダーに置き、下の電卓と重ならないよう縦を節約
+  $('#top').innerHTML = `${editing ? '<b>編集</b>' : ''}<div class="seg" id="type" style="flex:1">
+        <button data-v="out" class="out ${form.type==='out'?'on':''}">支出</button>
+        <button data-v="in" class="in ${form.type==='in'?'on':''}">収入</button></div>${editing ? '<button class="mini" id="cancel">キャンセル</button>' : ''}`;
   const days = S.lastBackup ? Math.floor((Date.now() - S.lastBackup)/864e5) : null;
   const needBk = S.entries.length > 0 && (days === null || days >= 30);
   $('#view').innerHTML = `
     ${needBk ? `<div class="banner">${days === null ? 'まだバックアップがありません' : `最後のバックアップから${days}日たちました`}。設定 → バックアップ から保存しておきましょう。</div>` : ''}
     <div class="card">
-      <div class="seg" id="type">
-        <button data-v="out" class="out ${form.type==='out'?'on':''}">支出</button>
-        <button data-v="in" class="in ${form.type==='in'?'on':''}">収入</button>
-      </div>
-      <div class="datebar" style="margin-top:8px">
+      <div class="datebar">
         <button id="prevD">‹</button>
         <input type="date" id="date" value="${form.date}">
         <button id="nextD">›</button>
       </div>
       <div class="row" style="margin-top:4px"><label>メモ</label><input id="memo" placeholder="未入力" value="${esc(form.memo)}" maxlength="60"></div>
     </div>
-    <div class="card">
+    <div class="card cats-card">
       <div class="cats" id="cats">${S.cats[form.type].map(c => `
         <button data-v="${esc(c.name)}" class="${c.name===form.cat?'on':''}"><span class="dot" style="background:${c.color}"></span>${esc(c.name)}</button>`).join('')}
       </div>
     </div>
-    <div class="amount ${form.type}" id="amt"><small>¥</small>${form.amount ? Number(form.amount).toLocaleString('ja-JP') : '0'}</div>
-    <div class="keypad" id="keys">${['7','8','9','4','5','6','1','2','3','00','0','⌫'].map(k=>`<button data-k="${k}">${k}</button>`).join('')}</div>
-    <div class="btns">
-      ${editing ? '<button class="btn danger" id="del">削除</button>' : ''}
-      <button class="btn" id="ok">${editing ? '更新する' : (form.type==='out' ? '支出を入力する' : '収入を入力する')}</button>
+    <div id="pad">
+      <div class="amount ${form.type}" id="amt">${amountHTML()}</div>
+      <div class="keypad" id="keys">${KEYS.map(k=>`<button data-k="${k}" class="${KEYCLS[k]||''}">${k}</button>`).join('')}</div>
+      <div class="btns">
+        ${editing ? '<button class="btn danger" id="del">削除</button>' : ''}
+        <button class="btn" id="ok">${editing ? '更新する' : (form.type==='out' ? '支出を入力する' : '収入を入力する')}</button>
+      </div>
     </div>`;
   $('#type').onclick = e => { const v = e.target.dataset.v; if (!v || v === form.type) return; form.type = v; form.cat = S.cats[v][0]?.name || ''; renderInput(); };
   $('#date').onchange = e => form.date = e.target.value || todayStr();
   $('#prevD').onclick = () => { form.date = addDay(form.date,-1); $('#date').value = form.date; };
   $('#nextD').onclick = () => { form.date = addDay(form.date, 1); $('#date').value = form.date; };
   $('#memo').oninput = e => form.memo = e.target.value;
+  // メモ入力中はiPhoneのキーボードと重ならないよう電卓を隠す
+  $('#memo').onfocus = () => document.body.classList.add('typing');
+  $('#memo').onblur = () => document.body.classList.remove('typing');
+  $('#memo').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+  // 固定パネルの高さ分だけ下に余白を取り、上の項目が隠れないようにする
+  const fit = () => { const p = $('#pad'); if (p) $('#view').style.paddingBottom = (p.offsetHeight + 70) + 'px'; };
+  fit(); requestAnimationFrame(fit);
   $('#cats').onclick = e => { const b = e.target.closest('button'); if (!b) return; form.cat = b.dataset.v;
     document.querySelectorAll('#cats button').forEach(x => x.classList.toggle('on', x === b)); };
   $('#keys').onclick = e => {
-    const k = e.target.dataset.k; if (!k) return;
-    if (k === '⌫') form.amount = form.amount.slice(0,-1);
-    else if (form.amount.length < 9) form.amount = (form.amount + k).replace(/^0+/, '');
-    $('#amt').innerHTML = `<small>¥</small>${form.amount ? Number(form.amount).toLocaleString('ja-JP') : '0'}`;
+    const k = e.target.closest('button')?.dataset.k; if (!k) return;
+    pressKey(k);
+    $('#amt').innerHTML = amountHTML();
   };
   $('#ok').onclick = submit;
   if (editing){
@@ -130,9 +139,61 @@ function renderInput(){
     };
   }
 }
+/* ===== 電卓 ===== */
+const KEYS = ['C','÷','×','⌫', '7','8','9','−', '4','5','6','+', '1','2','3','=', '0','00'];
+const KEYCLS = {'C':'fn','⌫':'fn','÷':'op','×':'op','−':'op','+':'op','=':'eq','0':'zero'};
+const isOp = c => '+−×÷'.includes(c);
+// 式を計算（×÷を先に）。結果は円単位に四捨五入。式が不完全なら末尾の演算子は無視
+function calc(expr){
+  const t = (expr || '').match(/\d+|[+−×÷]/g) || [];
+  while (t.length && isOp(t[t.length-1])) t.pop();
+  if (!t.length) return 0;
+  const st = [Number(t[0])];
+  for (let i = 1; i < t.length; i += 2){
+    const op = t[i], n = Number(t[i+1]);
+    if (op === '×') st.push(st.pop() * n);
+    else if (op === '÷') st.push(n === 0 ? NaN : st.pop() / n);
+    else st.push(op === '+' ? n : -n);
+  }
+  const r = Math.round(st.reduce((a,b)=>a+b, 0));
+  return Number.isFinite(r) ? r : NaN;
+}
+function pressKey(k){
+  let x = form.amount;
+  const last = x.slice(-1), seg = (x.match(/\d+$/) || [''])[0];
+  if (k === 'C') x = '';
+  else if (k === '⌫') x = x.slice(0, -1);
+  else if (k === '=') {
+    const r = calc(x);
+    if (Number.isNaN(r)) { toast('0では割れません'); return; }
+    if (r < 0) toast('計算結果がマイナスです');
+    x = r > 0 ? String(r) : '';
+  }
+  else if (isOp(k)) { if (!x) return; x = isOp(last) ? x.slice(0, -1) + k : x + k; }
+  else { // 数字
+    if (seg === '' && k === '00') return;
+    if (seg === '0') x = x.slice(0, -1);
+    if (seg.length + k.length > 9) return;
+    x += k;
+  }
+  form.amount = x;
+}
+function amountHTML(){
+  const x = form.amount;
+  if (/[+−×÷]/.test(x)) {
+    const r = calc(x);
+    let s = x.replace(/\d+/g, n => Number(n).toLocaleString('ja-JP'));
+    if (s.length > 34) s = '…' + s.slice(-33); // 長い式は末尾を表示
+    return `<div class="expr">${esc(s)}</div>
+      <small>= ¥</small>${Number.isNaN(r) ? '—' : r.toLocaleString('ja-JP')}`;
+  }
+  return `<small>¥</small>${x ? Number(x).toLocaleString('ja-JP') : '0'}`;
+}
+
 function submit(){
-  const amount = Number(form.amount);
-  if (!amount){ toast('金額を入力してください'); return; }
+  const amount = calc(form.amount);
+  if (Number.isNaN(amount)){ toast('0では割れません'); return; }
+  if (amount <= 0){ toast('金額を入力してください'); return; }
   if (!form.cat){ toast('カテゴリを選んでください'); return; }
   const data = {date:form.date, type:form.type, amount, cat:form.cat, memo:form.memo.trim()};
   if (form.id){
@@ -233,7 +294,7 @@ function renderReport(){
 
 /* ===== 設定 ===== */
 function renderSettings(){
-  $('#top').innerHTML = '<h1>設定</h1>';
+  $('#top').innerHTML = '<h1>その他</h1>';
   $('#view').onclick = null;
   const bk = S.lastBackup ? new Date(S.lastBackup).toLocaleDateString('ja-JP') : 'なし';
   $('#view').innerHTML = `
